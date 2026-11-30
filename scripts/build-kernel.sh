@@ -104,9 +104,10 @@ apt-get build-dep -y <downloaded .dsc>
 # as root the debs record real uid 0 anyway)
 PATH="/usr/lib/ccache:\$PATH" CCACHE_DIR=$output/ccache CCACHE_MAXSIZE=5G debian/rules clean
 # annotation pre-flight: probe the packaging's prepare target (config export,
-# olddefconfig, annotations --check); on CONFIG_CC_HAS_* -> y drift only
-# (compiler-capability probes), repair via the packaging's annotations
-# --write and re-run; any other drift hard-fails before the ~3h compile
+# olddefconfig, annotations --check); on CONFIG_CC_* drift only (values derived
+# from compiler feature tests), repair via the packaging's annotations
+# --write with the observed value and re-run; any other drift hard-fails
+# before the ~3h compile
 PATH="/usr/lib/ccache:\$PATH" CCACHE_DIR=$output/ccache CCACHE_MAXSIZE=5G debian/rules prepare-generic$gcc_arg
 PATH="/usr/lib/ccache:\$PATH" CCACHE_DIR=$output/ccache CCACHE_MAXSIZE=5G CONCURRENCY_LEVEL=$jobs KCFLAGS='$kcflags' skipabi=true skipdbg=true debian/rules binary-generic$gcc_arg
 collect linux-image-unsigned-* + linux-modules-* debs from <tree>/.. into $output/debs; known by-products (linux-headers-*/linux-buildinfo-*/linux-tools*/linux-cloud-tools*/linux-libc-dev*/linux-lib-rust-*/linux-bpf-dev*/linux-main-modules-*, any .ddeb) are ignored with a warning; any other unexpected .deb = fail
@@ -213,11 +214,14 @@ if [ "$(id -u)" = 0 ]; then fakeroot_cmd=(); else fakeroot_cmd=(fakeroot); fi
 # The packaging's annotations --check (inside stamp-prepare) compares the
 # packaged config policies against what olddefconfig computes with THIS
 # compiler. Building with a different compiler than the packaging pins
-# (COMPILER_OVERRIDE=gcc-14 vs noble's pinned gcc-13) legitimately flips
-# CONFIG_CC_HAS_* compiler-capability probes and fails the prepare stamp.
-# Run the developer prepare target once as a pre-flight: on probe-only drift,
-# repair via the packaging's own annotations --write and re-run; any other
-# drift is a real config change and hard-fails here, seconds into the build.
+# (COMPILER_OVERRIDE=gcc-14 vs noble's pinned gcc-13) legitimately re-derives
+# every CONFIG_CC_* symbol: capability probes flip to y and flag-valued
+# options take their compiler's string (CONFIG_CC_OPT_INLINE_MEMSET became
+# "-finline-stringops=memset" when the 44.44 source met gcc-14), either of
+# which fails the prepare stamp. Run the developer prepare target once as a
+# pre-flight: on CONFIG_CC_*-only drift, repair via the packaging's own
+# annotations --write with the observed value and re-run; any other drift is
+# a real config change and hard-fails here, seconds into the build.
 mkdir -p "$output" || die "cannot create $output"
 drift_log="$output/prepare-drift.log"
 prepare_args=(prepare-generic)
@@ -231,12 +235,13 @@ if ! ( cd "$tree" && PATH="/usr/lib/ccache:$PATH" CCACHE_DIR="$ccache_dir" CCACH
   case "$rc" in
     0)
       while IFS= read -r pair; do
-        opt=${pair%=*}
+        opt=${pair%%=*}
+        val=${pair#*=}
         ( cd "$tree" && python3 debian/scripts/misc/annotations \
             -f "$DEBIAN/config/annotations" --arch amd64 --flavour generic \
-            --config "$opt" --write y ) \
-          || die "annotations --write $opt=y failed (see $drift_log)"
-        echo "build-kernel: annotations sync: $pair (compiler-capability probe)"
+            --config "$opt" --write="$val" ) \
+          || die "annotations --write $opt=$val failed (see $drift_log)"
+        echo "build-kernel: annotations sync: $pair (compiler-capability symbol)"
       done <<EOF
 $fixed
 EOF
