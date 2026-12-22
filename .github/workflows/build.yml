@@ -9,12 +9,16 @@ name: build
 
 on:
   schedule:
-    # daily 05:00 UTC (GitHub cron's day-of-week range is 0-6 only; the check
-    # job sets the re-sign output itself — on Sundays via `date -u +%u`, and
-    # whenever the published index's Valid-Until is missing, unparseable, or
-    # within 3 days of expiry, so an outage followed by a non-Sunday resume
-    # still re-dates + re-signs instead of letting the index go stale).
-    - cron: 0 5 * * *
+    # hourly at :17 past (GitHub cron's day-of-week range is 0-6 only; the
+    # offset-minute avoids the top-of-hour schedule contention that delayed
+    # the daily runs by 5-8h, and hourly bounds the upstream-to-publish gap
+    # to ~1h since the no-change check exits in well under a minute).
+    # The check job sets the re-sign output itself — on Sundays via
+    # `date -u +%u`, and whenever the published index's Valid-Until is
+    # missing, unparseable, or within 3 days of expiry, so an outage
+    # followed by a non-Sunday resume still re-dates + re-signs instead of
+    # letting the index go stale).
+    - cron: 17 * * * *
   workflow_dispatch:
 
 # Overlapping runs must never race on the same halokN or on the same index
