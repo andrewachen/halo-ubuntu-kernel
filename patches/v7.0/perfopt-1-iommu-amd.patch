@@ -24,9 +24,10 @@ teardown never clears the bit while a peer behind the same IOMMU still
 needs it.
 
 The per-device flag is cleared on every teardown path
-(blocked_domain_attach, release_device, and amd_iommu_disable_perfopt),
-dropping the reference with it, so a reused dev_data never carries stale
-PerfOpt state onto its next bind.
+(blocked_domain_attach_device, amd_iommu_identity_attach -- the release-domain
+path for devices with direct-mapped regions, and
+amd_iommu_disable_perfopt), dropping the reference with it, so a reused
+dev_data never carries stale PerfOpt state onto its next bind.
 
 On suspend/resume the hardware is reprogrammed from scratch:
 amd_iommu_perfopt_clear() forces the bit off without touching the
@@ -48,17 +49,25 @@ Signed-off-by: Jatin Kataria <jkataria@netflix.com>
 Signed-off-by: Mario Limonciello <mario.limonciello@amd.com>
 Backported to the Ubuntu 7.0 kernel.
   [backport] includes upstream tree fixup: forward-declare struct pci_dev (i386 build failure, Joerg Roedel).
+  [backport 7.0.0-56] upstream removed amd_iommu_release_device() as empty
+  (fa77b023eb80, "iommu/amd: remove obsolete domain pointer warning on
+  release"); the release-time perfopt_put moved to amd_iommu_identity_attach,
+  which the core reaches at release for devices whose release domain is the
+  identity domain (require_direct). Normal releases tear down through
+  blocked_domain_attach_device. The core skips the release-domain attach for
+  deferred-attach devices, but those have never completed an attach and so
+  cannot hold a PerfOpt reference.
 ---
 v2:
  * rebase on 7.3-rc2
  * add tag
 ---
- drivers/iommu/amd/amd_iommu.h       |   3 +
- drivers/iommu/amd/amd_iommu_types.h |   7 +
- drivers/iommu/amd/init.c            |  43 ++++++
- drivers/iommu/amd/iommu.c           | 214 ++++++++++++++++++++++++++++
- include/linux/amd-iommu.h           |  11 ++
- 5 files changed, 278 insertions(+)
+ drivers/iommu/amd/amd_iommu.h       | 3 +++
+ drivers/iommu/amd/amd_iommu_types.h | 7 +++++++
+ drivers/iommu/amd/init.c            | 43 +++++++++++++++++++++++++++++++++++++++++++
+ drivers/iommu/amd/iommu.c           | 226 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ include/linux/amd-iommu.h           | 12 ++++++++++++
+ 5 files changed, 291 insertions(+)
 
 diff --git a/drivers/iommu/amd/amd_iommu.h b/drivers/iommu/amd/amd_iommu.h
 index 834d8fabf..39e4b1aeb 100644
@@ -186,10 +195,9 @@ index b449753d1..61878393b 100644
  	amd_iommu_enable_interrupts();
  }
 diff --git a/drivers/iommu/amd/iommu.c b/drivers/iommu/amd/iommu.c
-index 029665432..23f3f013e 100644
 --- a/drivers/iommu/amd/iommu.c
 +++ b/drivers/iommu/amd/iommu.c
-@@ -2363,6 +2363,9 @@ static int attach_device(struct device *dev,
+@@ -2393,6 +2393,9 @@ static int attach_device(struct device *
  	if (ret)
  		goto out;
  
@@ -199,7 +207,7 @@ index 029665432..23f3f013e 100644
  	/* Setup GCR3 table */
  	if (pdom_is_sva_capable(domain)) {
  		ret = init_gcr3_table(dev_data, domain);
-@@ -2387,6 +2390,7 @@ static int attach_device(struct device *dev,
+@@ -2417,6 +2420,7 @@ static int attach_device(struct device *
  		pdev_enable_cap_ats(pdev);
  	}
  
@@ -207,7 +215,7 @@ index 029665432..23f3f013e 100644
  	/* Update data structures */
  	dev_data->domain = domain;
  	spin_lock_irqsave(&domain->lock, flags);
-@@ -2455,6 +2459,192 @@ static void detach_device(struct device *dev)
+@@ -2485,6 +2489,205 @@ out:
  	mutex_unlock(&dev_data->mutex);
  }
  
@@ -396,46 +404,58 @@ index 029665432..23f3f013e 100644
 +	if (attach_device(&pdev->dev, domain))
 +		pci_err(pdev, "failed to restore caps after PerfOpt disable\n");
 +}
++static void amd_iommu_drop_perfopt(struct device *dev,
++				   struct iommu_dev_data *dev_data)
++{
++	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
++
++	if (!dev_data->perfopt)
++		return;
++
++	if (WARN_ON(perfopt_put(iommu)))
++		dev_err(dev, "IOMMU%d: failed to clear PerfOpt\n", iommu->index);
++	dev_data->perfopt = false;
++}
++
 +EXPORT_SYMBOL_GPL(amd_iommu_disable_perfopt);
  static struct iommu_device *amd_iommu_probe_device(struct device *dev)
  {
  	struct iommu_device *iommu_dev;
-@@ -2522,6 +2712,14 @@ static struct iommu_device *amd_iommu_probe_device(struct device *dev)
- static void amd_iommu_release_device(struct device *dev)
- {
- 	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
-+	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
-+
-+	if (dev_data->perfopt) {
-+		if (WARN_ON(perfopt_put(iommu)))
-+			dev_err(dev, "IOMMU%d: failed to clear PerfOpt on release\n",
-+				iommu->index);
-+		dev_data->perfopt = false;
-+	}
- 
- 	WARN_ON(dev_data->domain);
- 
-@@ -2895,6 +3093,19 @@ static int blocked_domain_attach_device(struct iommu_domain *domain,
+@@ -2913,6 +3116,12 @@ static int blocked_domain_attach_device(
  					struct iommu_domain *old)
  {
  	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
-+	struct amd_iommu *iommu = get_amd_iommu_from_dev_data(dev_data);
-+
 +	/*
 +	 * blocked_domain is also the .release_domain, so this is the normal
 +	 * teardown path: drop the reference and clear the flag here too, and
 +	 * don't fail teardown if the WARN-guarded write doesn't stick.
 +	 */
-+	if (dev_data->perfopt) {
-+		if (WARN_ON(perfopt_put(iommu)))
-+			dev_err(dev, "IOMMU%d: failed to clear PerfOpt for blocked domain\n",
-+				iommu->index);
-+		dev_data->perfopt = false;
-+	}
++	amd_iommu_drop_perfopt(dev, dev_data);
  
  	if (dev_data->domain)
  		detach_device(dev);
-@@ -2963,6 +3174,9 @@ static int amd_iommu_attach_device(struct iommu_domain *dom, struct device *dev,
+@@ -2946,6 +3155,20 @@ static struct protection_domain identity
+ static int amd_iommu_identity_attach(struct iommu_domain *dom, struct device *dev,
+ 				     struct iommu_domain *old)
+ {
++	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
++
++	/*
++	 * The core attaches the release domain before every device release;
++	 * for devices with direct-mapped regions (require_direct) that is
++	 * the identity domain, so this is their release-time teardown path:
++	 * drop the reference and clear the flag here too, and don't fail
++	 * teardown if the WARN-guarded write doesn't stick. This runs before
++	 * the SNP rejection below on purpose: iommu_deinit_device() ignores
++	 * the attach result, so a refused attach must still drop the
++	 * reference.
++	 */
++	amd_iommu_drop_perfopt(dev, dev_data);
++
+ 	/*
+ 	 * Don't allow attaching a device to the identity domain if SNP is
+ 	 * enabled.
+@@ -2981,6 +3204,9 @@ static int amd_iommu_attach_device(struc
  	struct amd_iommu *iommu = get_amd_iommu_from_dev(dev);
  	int ret;
  
